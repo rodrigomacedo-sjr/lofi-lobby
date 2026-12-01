@@ -248,7 +248,7 @@ const lobbyRoot = new THREE.Group();
 lobbyRoot.name = "Lobby";
 scene.add(lobbyRoot);
 
-const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 1000);
+const camera = new THREE.PerspectiveCamera(30, 1, 1, 1000);
 
 // Night: weak bluish moonlight; the lamp posts are the main light.
 // Colors and intensities here are overwritten by the day/night look (applyLook).
@@ -3454,13 +3454,18 @@ function useFeetDepth(mesh, feet = new THREE.Vector3(), order = 10) {
     before.call(mesh.material, shader, renderer);
     shader.uniforms.uFeet = uFeet;
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nuniform vec3 uFeet;")
+      .replace("#include <common>", "#include <common>\nuniform vec3 uFeet;\nflat varying float feetDepth;")
       .replace(
         "#include <project_vertex>",
         `#include <project_vertex>
 vec4 feetClip = projectionMatrix * viewMatrix * vec4(uFeet, 1.0);
-gl_Position.z = (feetClip.z / feetClip.w) * gl_Position.w;`,
+float feetZ = feetClip.z / feetClip.w;
+feetDepth = feetZ * 0.5 + 0.5;
+gl_Position.z = feetZ * gl_Position.w;`,
       );
+    shader.fragmentShader = shader.fragmentShader
+      .replace("#include <common>", "#include <common>\nflat varying float feetDepth;")
+      .replace("#include <alphatest_fragment>", "#include <alphatest_fragment>\ngl_FragDepth = feetDepth;");
   };
   return uFeet.value;
 }
@@ -3482,13 +3487,16 @@ lobbyRoot.add(lucarioGroundShadow);
 const _toCam = new THREE.Vector3();
 const occlusionRay = new THREE.Ray();
 const _hit = new THREE.Vector3();
+const cameraBack = new THREE.Vector3();
+const trainerRenderOrder = (id) => 10 + parseInt(id, 16) / 2 ** 32;
 // reference point for a trainer standing at (x, y, z): the feet, pulled a bit toward the camera
-function setFeet(feet, x, y, z) {
+function setFeet(feet, x, y, z, depthDirection = _toCam) {
   feet.set(x, y + 0.2, z);
   // 2.4: covers the body height seen from above (tops of objects right behind
   // are closer to the camera than the feet). Smaller = objects behind cut the head;
   // larger = the sprite starts drawing over things that are in front of it.
   _toCam.copy(camera.position).sub(feet).normalize();
+  const depthScale = depthDirection === _toCam ? 1 : Math.max(0, _toCam.dot(depthDirection));
   // the message board is thin, so right behind it the full margin would put the feet in front of it:
   // there the margin shrinks to what fits between the feet and the board's back
   let margin = 2.4;
@@ -3496,21 +3504,25 @@ function setFeet(feet, x, y, z) {
   occlusionRay.set(feet, _toCam);
   for (const box of benchBoxes) {
     if (box.containsPoint(feet)) continue; // sitting on it (side benches)
-    if (occlusionRay.intersectBox(box, _hit)) margin = Math.min(margin, Math.max(0, feet.distanceTo(_hit) - 0.1));
+    if (occlusionRay.intersectBox(box, _hit)) margin = Math.min(margin, Math.max(0, feet.distanceTo(_hit) - 0.1) * depthScale);
   }
   // (the same for the candles on the grass, which are small and low)
   for (const [thing, halfWidth] of sceneId === HOME ? [[board, 5], [candles, 1.6]] : lake ? [[lake.board, 5]] : []) {
     const behind = thing.position.z - z;
     if (behind > 0 && Math.abs(x - thing.position.x) < halfWidth)
-      margin = Math.max(0, Math.min(margin, behind * _toCam.z - 0.3));
+      margin = Math.min(margin, Math.max(0, behind * _toCam.z - 0.3) * depthScale);
   }
-  feet.addScaledVector(_toCam, margin);
+  feet.addScaledVector(depthDirection, margin);
 }
-function updateOcclusion() {
-  setFeet(myFeet, pos.x + slide.x, pos.y, pos.z + slide.z);
+function updateOcclusion(groundY) {
+  camera.getWorldDirection(cameraBack).negate();
+  setFeet(myFeet, sprite.position.x, groundY, sprite.position.z, cameraBack);
   setFeet(capyFeet, capy.mesh.position.x, capy.mesh.position.y, capy.mesh.position.z);
   if (sceneId === HOME && lucario.mesh.visible) setFeet(lucarioFeet, lucario.mesh.position.x, lucario.mesh.position.y, lucario.mesh.position.z);
-  for (const o of others.values()) setFeet(o.feet, o.mesh.position.x, o.mesh.position.y, o.mesh.position.z);
+  for (const { mesh, feet } of others.values()) {
+    const { x, y, z } = mesh.position;
+    setFeet(feet, x, y + (mesh.userData.lift || 0), z, cameraBack);
+  }
   // After trainers: a perched cat shares its rider's depth nudged slightly forward so it sits
   // over the cap without Z-fighting while still hiding behind walls/benches in front of the rider.
   for (const cat of cats) {
@@ -3795,7 +3807,7 @@ function heldTextures(item, d, shape, sink = 0) {
 function createHeld(feet) {
   const mesh = new THREE.Mesh(
     characterGeo,
-    new THREE.MeshLambertMaterial({ map: glowTexture, emissiveMap: glowTexture, emissive: 0xffffff, emissiveIntensity: 0.9, transparent: true, alphaTest: 0.05, side: THREE.DoubleSide }),
+    new THREE.MeshLambertMaterial({ map: glowTexture, emissiveMap: glowTexture, emissive: 0xffffff, emissiveIntensity: 0.9, blending: THREE.CustomBlending, blendSrcAlpha: THREE.OneFactor, alphaTest: 0.05, side: THREE.DoubleSide }),
   );
   mesh.scale.set(5, 5, 1);
   mesh.visible = false;
@@ -3819,6 +3831,7 @@ function showHeld(mesh, body, cfg, item, d, grounded) {
   if (!shape) return void (mesh.visible = false);
   const sink = grounded ? Math.round((SIT_DROP * 32) / framePos(cfg, d, 0).h) : 0; // sheet pixels to art pixels
   [mesh.material.map, mesh.material.emissiveMap] = heldTextures(item, d, shape, sink);
+  mesh.renderOrder = body.renderOrder + 0.25 / 2 ** 32;
   mesh.position.copy(body.position);
   mesh.rotation.copy(body.rotation);
 }
@@ -4281,6 +4294,7 @@ function createOther(p) {
     prs: p.prs | 0, // merged pull requests: the contributor badge
     n: Number.isInteger(p.n) ? p.n : -1, // account number (-1: no account), for the profile
   };
+  mesh.renderOrder = trainerRenderOrder(p.id);
   mesh.position.copy(o.target);
   others.set(p.id, o);
   updateCount();
@@ -4396,6 +4410,7 @@ function connect() {
     const m = JSON.parse(ev.data);
     if (m.t === "you") {
       myId = m.id;
+      sprite.renderOrder = trainerRenderOrder(myId);
       ttt.setOnline(true);
       if (Number.isFinite(m.now)) clockOffset = m.now - Date.now(); // the capybara walks by the room's clock
       applyChristmas(); // the room's date, not this device's
@@ -6310,10 +6325,11 @@ function loop() {
   updateOthers(dt);
   ttt.update(dt, dayAmount, waterUniforms.uTime.value);
 
+  const groundY = seat?.y ?? topHeight(pos.x, pos.z);
   // smooth the height so it doesn't jitter on small terrain steps
   pos.y = THREE.MathUtils.lerp(
     pos.y,
-    seat?.y ?? topHeight(pos.x, pos.z),
+    groundY,
     Math.min(1, dt * 12),
   );
   const k = Math.exp(-dt * 9);
@@ -6336,7 +6352,7 @@ function loop() {
   updateFishing();
   updateCats();
   updateLucario();
-  updateOcclusion();
+  updateOcclusion(groundY);
   // facing the camera, tilted only halfway (the shadow looks like a standing body)
   sprite.rotation.set(camera.rotation.x * 0.5, 0, 0);
   showHeld(myHeld, sprite, CHARACTER.cfg, myHold, heldDir(myHold, seat, !walking, dir, grounded), grounded);

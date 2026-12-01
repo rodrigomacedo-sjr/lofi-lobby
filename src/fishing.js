@@ -171,7 +171,7 @@ export function createFishingGear({ scene, camera, feetDepth, shape, frozen = ()
   const rodTex = rodArt("down").tex;
   const rod = new THREE.Mesh(
     new THREE.PlaneGeometry(1, 1).translate(0, ROD_LIFT, 0),
-    new THREE.MeshLambertMaterial({ map: rodTex, emissiveMap: rodTex, emissive: 0xffffff, emissiveIntensity: 0.7, transparent: true, alphaTest: 0.05, side: THREE.DoubleSide }),
+    new THREE.MeshLambertMaterial({ map: rodTex, emissiveMap: rodTex, emissive: 0xffffff, emissiveIntensity: 0.7, blending: THREE.CustomBlending, blendSrcAlpha: THREE.OneFactor, alphaTest: 0.05, side: THREE.DoubleSide }),
   );
   rod.scale.set(10, 10, 1);
   feetDepth(rod);
@@ -285,6 +285,7 @@ gl_Position.xy = (cell / uRes * 2.0 - 1.0) * gl_Position.w;`,
     const art = rods[key] || rodArt(dir, windUp, sh);
     if (sh) rods[key] = art;
     rod.material.map = rod.material.emissiveMap = art.tex;
+    rod.renderOrder = body.renderOrder + 0.5 / 2 ** 32;
     rod.position.copy(body.position);
     rod.rotation.copy(body.rotation);
     if (p === "bite" && Math.sin(t * 9) > 0) rod.position.y -= PX; // tugged one pixel down
